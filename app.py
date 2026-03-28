@@ -28,9 +28,9 @@ from io import StringIO
 # ============================================================
 # CUSTOMER CONFIG — fill in to pre-load credentials
 # ============================================================
-CUSTOMER_API_KEY      = ""   # e.g. "To find this go to Copilot → Workspace Settings → Integrations → Copilot API (near the bottom) Copy that wholes string and paste it here"
-CUSTOMER_API_PASSWORD = ""   # e.g. "This is just below the API key in the same place"
-CUSTOMER_NAME         = ""   # e.g. "Customer Name" — shown in the page title
+CUSTOMER_API_KEY      = ""   # e.g. "EDfSDy4smN6DdXjl8frFA8PlLhupsYGI9sZvGloa"
+CUSTOMER_API_PASSWORD = ""   # e.g. "68dec25d-8419-4cdf-a0b4-d574c81520bc"
+CUSTOMER_NAME         = ""   # e.g. "Franklin Covey" — shown in the page title
 # ============================================================
 
 BASE_URL = "https://rest-api.copilot.clari.com"
@@ -60,12 +60,12 @@ def derive_duration(detail):
     return duration_sec
 
 
-def format_transcript_to_text(calls, header_title, days_back):
+def format_transcript_to_text(calls, header_title, date_label):
     """Convert a list of call dicts into the clean .txt format."""
     lines = []
     lines.append("=" * 60)
     lines.append(header_title)
-    lines.append(f"Last {days_back} days  |  Total calls: {len(calls)}")
+    lines.append(f"{date_label}  |  Total calls: {len(calls)}")
     lines.append("=" * 60 + "\n")
 
     for i, call in enumerate(calls):
@@ -139,12 +139,11 @@ def fetch_call_detail(call_id, headers, log_fn):
 
 # --- Export functions ---
 
-def export_recent_calls(headers, max_calls, days_back, min_minutes, page_size, log_fn):
-    since = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%dT00:00:00Z")
-    now   = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
+def export_recent_calls(headers, max_calls, since, until, min_minutes, page_size, log_fn):
     min_sec = min_minutes * 60
+    now = until
 
-    log_fn(f"📡 Fetching calls from the last {days_back} days...")
+    log_fn(f"📡 Fetching calls from {since[:10]} to {until[:10]}...")
     candidate_calls = []
 
     for call_type in ["ZOOM", "MS_TEAMS", "GOOGLE_MEET"]:
@@ -154,7 +153,7 @@ def export_recent_calls(headers, max_calls, days_back, min_minutes, page_size, l
 
         while type_count < max_calls:
             r = requests.get(f"{BASE_URL}/calls", headers=headers, params={
-                "filterTimeGt": since, "filterTimeLt": now,
+                "filterTimeGt": since, "filterTimeLt": until,
                 "filterStatus": "POST_PROCESSING_DONE",
                 "filterType": call_type,
                 "sortTime": "desc",
@@ -207,18 +206,16 @@ def export_recent_calls(headers, max_calls, days_back, min_minutes, page_size, l
     return results
 
 
-def export_by_rep(headers, rep_email, max_calls, days_back, min_minutes, page_size, log_fn):
-    since = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%dT00:00:00Z")
-    now   = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
+def export_by_rep(headers, rep_email, max_calls, since, until, min_minutes, page_size, log_fn):
     min_sec = min_minutes * 60
 
-    log_fn(f"📡 Fetching calls for rep: {rep_email}")
+    log_fn(f"📡 Fetching calls for rep: {rep_email} ({since[:10]} to {until[:10]})")
     candidate_calls = []
     skip = 0
 
     while len(candidate_calls) < max_calls * 2:
         r = requests.get(f"{BASE_URL}/calls", headers=headers, params={
-            "filterTimeGt": since, "filterTimeLt": now,
+            "filterTimeGt": since, "filterTimeLt": until,
             "filterStatus": "POST_PROCESSING_DONE",
             "filterUser": rep_email,
             "sortTime": "desc",
@@ -269,11 +266,8 @@ def export_by_rep(headers, rep_email, max_calls, days_back, min_minutes, page_si
     return results
 
 
-def export_by_topic(headers, topics, max_per_topic, days_back, page_size, log_fn):
-    since = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%dT00:00:00Z")
-    now   = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
-
-    log_fn(f"📡 Fetching calls for topics: {topics}")
+def export_by_topic(headers, topics, max_per_topic, since, until, page_size, log_fn):
+    log_fn(f"📡 Fetching calls for topics: {topics} ({since[:10]} to {until[:10]})")
     all_candidate_calls = []
 
     for topic in topics:
@@ -283,7 +277,7 @@ def export_by_topic(headers, topics, max_per_topic, days_back, page_size, log_fn
 
         while topic_count < max_per_topic:
             r = requests.get(f"{BASE_URL}/calls", headers=headers, params={
-                "filterTimeGt": since, "filterTimeLt": now,
+                "filterTimeGt": since, "filterTimeLt": until,
                 "filterStatus": "POST_PROCESSING_DONE",
                 "filterTopics": topic,
                 "sortTime": "desc",
@@ -383,31 +377,49 @@ export_type = st.radio(
 
 st.divider()
 
+# --- Date range (applies to all export types) ---
+st.subheader("3. Date Range")
+col1, col2 = st.columns(2)
+with col1:
+    date_start = st.date_input(
+        "From",
+        value=datetime.now(timezone.utc).date() - timedelta(days=30),
+        max_value=datetime.now(timezone.utc).date()
+    )
+with col2:
+    date_end = st.date_input(
+        "To",
+        value=datetime.now(timezone.utc).date(),
+        max_value=datetime.now(timezone.utc).date()
+    )
+
+since = datetime(date_start.year, date_start.month, date_start.day, tzinfo=timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
+until = datetime(date_end.year, date_end.month, date_end.day, 23, 59, 59, tzinfo=timezone.utc).strftime("%Y-%m-%dT23:59:59Z")
+date_label = f"{date_start.strftime('%b %d, %Y')} → {date_end.strftime('%b %d, %Y')}"
+
+st.divider()
+
 # --- Settings per export type ---
-st.subheader("3. Settings")
+st.subheader("4. Settings")
 
 if export_type == "Recent Calls":
-    col1, col2, col3 = st.columns(3)
+    col1, col2 = st.columns(2)
     with col1:
         max_calls = st.number_input("Max calls", min_value=10, max_value=500, value=100, step=10)
     with col2:
-        days_back = st.number_input("Days back", min_value=1, max_value=90, value=30, step=1)
-    with col3:
         min_minutes = st.number_input("Min duration (min)", min_value=0, max_value=60, value=15, step=5)
     output_filename = "recent_calls.txt"
-    header_title    = f"RECENT CALLS — Last {days_back} days"
+    header_title    = f"RECENT CALLS — {date_label}"
 
 elif export_type == "Calls by Rep":
     rep_email = st.text_input("Rep email address", placeholder="rep@yourcompany.com")
-    col1, col2, col3 = st.columns(3)
+    col1, col2 = st.columns(2)
     with col1:
         max_calls = st.number_input("Max calls", min_value=10, max_value=500, value=50, step=10)
     with col2:
-        days_back = st.number_input("Days back", min_value=1, max_value=90, value=30, step=1)
-    with col3:
         min_minutes = st.number_input("Min duration (min)", min_value=0, max_value=60, value=0, step=5)
     output_filename = f"calls_{rep_email.split('@')[0] if rep_email else 'rep'}.txt"
-    header_title    = f"CALLS FOR REP: {rep_email if 'rep_email' in dir() else ''}"
+    header_title    = f"CALLS FOR REP: {rep_email if 'rep_email' in dir() else ''} — {date_label}"
 
 elif export_type == "Calls by Topic":
     # Fetch topics dynamically if credentials are present
@@ -434,13 +446,9 @@ elif export_type == "Calls by Topic":
         )
         selected_topics = [t.strip() for t in topics_raw.split(",") if t.strip()]
 
-    col1, col2 = st.columns(2)
-    with col1:
-        max_per_topic = st.number_input("Max calls per topic", min_value=10, max_value=200, value=50, step=10)
-    with col2:
-        days_back = st.number_input("Days back", min_value=1, max_value=90, value=30, step=1)
+    max_per_topic = st.number_input("Max calls per topic", min_value=10, max_value=200, value=50, step=10)
     output_filename = "calls_by_topic.txt"
-    header_title    = f"CALLS MENTIONING: {', '.join(selected_topics) if 'selected_topics' in dir() and selected_topics else '[topics]'}"
+    header_title    = f"CALLS MENTIONING: {', '.join(selected_topics) if 'selected_topics' in dir() and selected_topics else '[topics]'} — {date_label}"
 
 # --- Advanced settings ---
 with st.expander("⚙️ Advanced settings (large workspaces)"):
@@ -454,7 +462,7 @@ with st.expander("⚙️ Advanced settings (large workspaces)"):
 st.divider()
 
 # --- Run ---
-st.subheader("4. Run")
+st.subheader("5. Run")
 
 if st.button("▶️ Run Export", type="primary", use_container_width=True):
     # Validate
@@ -485,11 +493,11 @@ if st.button("▶️ Run Export", type="primary", use_container_width=True):
     try:
         with st.spinner("Fetching calls from Copilot API..."):
             if export_type == "Recent Calls":
-                results = export_recent_calls(headers, max_calls, days_back, min_minutes, page_size, log)
+                results = export_recent_calls(headers, max_calls, since, until, min_minutes, page_size, log)
             elif export_type == "Calls by Rep":
-                results = export_by_rep(headers, rep_email, max_calls, days_back, min_minutes, page_size, log)
+                results = export_by_rep(headers, rep_email, max_calls, since, until, min_minutes, page_size, log)
             elif export_type == "Calls by Topic":
-                results = export_by_topic(headers, selected_topics, max_per_topic, days_back, page_size, log)
+                results = export_by_topic(headers, selected_topics, max_per_topic, since, until, page_size, log)
 
         if not results:
             st.warning("No calls found matching your criteria. Try expanding the date range or adjusting filters.")
@@ -498,7 +506,7 @@ if st.button("▶️ Run Export", type="primary", use_container_width=True):
         log(f"\n✅ Done — {len(results)} calls exported.")
 
         # Format output
-        text_output = format_transcript_to_text(results, header_title, days_back)
+        text_output = format_transcript_to_text(results, header_title, date_label)
 
         st.success(f"✅ **{len(results)} calls exported** — ready to download.")
 
