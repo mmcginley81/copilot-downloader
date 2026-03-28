@@ -28,9 +28,9 @@ from io import StringIO
 # ============================================================
 # CUSTOMER CONFIG — fill in to pre-load credentials
 # ============================================================
-CUSTOMER_API_KEY      = ""   # e.g. "EDfSDy4smN6DdXjl8frFA8PlLhupsYGI9sZvGloa"
-CUSTOMER_API_PASSWORD = ""   # e.g. "68dec25d-8419-4cdf-a0b4-d574c81520bc"
-CUSTOMER_NAME         = ""   # e.g. "Franklin Covey" — shown in the page title
+CUSTOMER_API_KEY      = ""   # e.g. "find in Copilot → Workspace Settings → Integrations → Copilot API"
+CUSTOMER_API_PASSWORD = ""   # e.g. "find in Copilot → Workspace Settings → Integrations → Copilot API"
+CUSTOMER_NAME         = ""   # e.g. "Acme Company" — shown in the page title
 # ============================================================
 
 BASE_URL = "https://rest-api.copilot.clari.com"
@@ -339,6 +339,90 @@ def export_by_topic(headers, topics, max_per_topic, since, until, page_size, log
     return results
 
 
+def export_by_account(headers, account_name, rep_email, max_candidates, since, until, page_size, log_fn):
+    log_fn(f"📡 Searching for calls from account: '{account_name}'")
+    if rep_email:
+        log_fn(f"   Narrowing pool by rep: {rep_email}")
+    else:
+        log_fn(f"   ⚠️ No rep email set — searching all reps (slower)")
+
+    # Step 1: Fetch candidate calls (filtered by rep if provided)
+    candidate_calls = []
+    skip = 0
+
+    while len(candidate_calls) < max_candidates:
+        params = {
+            "filterTimeGt": since, "filterTimeLt": until,
+            "filterStatus": "POST_PROCESSING_DONE",
+            "sortTime": "desc",
+            "limit": page_size, "skip": skip,
+            "includePagination": "false"
+        }
+        if rep_email:
+            params["filterUser"] = rep_email
+
+        r = requests.get(f"{BASE_URL}/calls", headers=headers, params=params)
+
+        if r.status_code == 502:
+            log_fn(f"  ⚠️ 502 at skip={skip} — stopping candidate fetch")
+            break
+        if r.status_code != 200:
+            log_fn(f"  ❌ Error {r.status_code}")
+            break
+
+        calls = r.json().get("calls", [])
+        if not calls:
+            break
+
+        candidate_calls.extend(calls)
+        skip += page_size
+        log_fn(f"  {len(candidate_calls)} candidate calls fetched...")
+        time.sleep(0.2)
+
+    log_fn(f"\n✅ {len(candidate_calls)} candidates. Now checking each for account match...")
+    log_fn(f"   This may take a while — checking one call at a time.\n")
+
+    # Step 2: Fetch details and match on account_name
+    results = []
+    checked = 0
+    skipped_account = 0
+
+    for call in candidate_calls:
+        checked += 1
+        detail = fetch_call_detail(call["id"], headers, log_fn)
+        if not detail:
+            continue
+
+        call_account = detail.get("account_name", "") or ""
+        if account_name.lower() not in call_account.lower():
+            skipped_account += 1
+            time.sleep(0.1)
+            continue
+
+        duration_sec = derive_duration(detail)
+        duration_min = round(duration_sec / 60, 1)
+
+        log_fn(f"  ✓ [{checked}/{len(candidate_calls)}] {call.get('title','?')[:45]} | {call_account} | {duration_min} min")
+
+        results.append({
+            "call_id": call["id"],
+            "title": call.get("title", "Untitled"),
+            "type": call.get("type", "?"),
+            "date": call.get("time", ""),
+            "duration_min": duration_min,
+            "account": call_account,
+            "deal_name": detail.get("deal_name", ""),
+            "deal_stage": detail.get("deal_stage_live", ""),
+            "matched_topics": detail.get("topics", []),
+            "summary": detail.get("summary", {}),
+            "transcript": detail.get("transcript") or [],
+        })
+        time.sleep(0.2)
+
+    log_fn(f"\n  Checked: {checked} | Matched: {len(results)} | Skipped (wrong account): {skipped_account}")
+    return results
+
+
 # ============================================================
 # UI
 # ============================================================
@@ -371,7 +455,7 @@ st.subheader("2. What do you want to download?")
 
 export_type = st.radio(
     "Export type",
-    options=["Recent Calls", "Calls by Rep", "Calls by Topic"],
+    options=["Recent Calls", "Calls by Rep", "Calls by Topic", "Calls by Account"],
     horizontal=True
 )
 
@@ -450,6 +534,28 @@ elif export_type == "Calls by Topic":
     output_filename = "calls_by_topic.txt"
     header_title    = f"CALLS MENTIONING: {', '.join(selected_topics) if 'selected_topics' in dir() and selected_topics else '[topics]'} — {date_label}"
 
+elif export_type == "Calls by Account":
+    account_name = st.text_input(
+        "Account name",
+        placeholder="Acme Corp",
+        help="Partial match — 'Acme' will match 'Acme Corp' and 'Acme Inc'"
+    )
+    rep_email_acct = st.text_input(
+        "Rep email (strongly recommended)",
+        placeholder="rep@yourcompany.com",
+        help="Strongly recommended — narrows the search pool and runs much faster. Leave blank to search all reps."
+    )
+    if not rep_email_acct:
+        st.warning("⚠️ Without a rep email this will check every call in the date range one by one — it will be slow on large workspaces.")
+
+    max_candidates = st.number_input(
+        "Max candidates to check",
+        min_value=25, max_value=500, value=200, step=25,
+        help="The app checks this many calls looking for your account. Raise it if you're not finding enough matches."
+    )
+    output_filename = f"calls_{account_name.replace(' ', '_') if account_name else 'account'}.txt"
+    header_title    = f"CALLS FOR ACCOUNT: {account_name.upper() if account_name else ''} — {date_label}"
+
 # --- Advanced settings ---
 with st.expander("⚙️ Advanced settings (large workspaces)"):
     page_size = st.slider(
@@ -478,6 +584,10 @@ if st.button("▶️ Run Export", type="primary", use_container_width=True):
         st.error("Please select or enter at least one topic.")
         st.stop()
 
+    if export_type == "Calls by Account" and not account_name:
+        st.error("Please enter an account name.")
+        st.stop()
+
     headers = get_headers(api_key, api_password)
 
     # Progress log
@@ -498,6 +608,8 @@ if st.button("▶️ Run Export", type="primary", use_container_width=True):
                 results = export_by_rep(headers, rep_email, max_calls, since, until, min_minutes, page_size, log)
             elif export_type == "Calls by Topic":
                 results = export_by_topic(headers, selected_topics, max_per_topic, since, until, page_size, log)
+            elif export_type == "Calls by Account":
+                results = export_by_account(headers, account_name, rep_email_acct, max_candidates, since, until, page_size, log)
 
         if not results:
             st.warning("No calls found matching your criteria. Try expanding the date range or adjusting filters.")
