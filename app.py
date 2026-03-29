@@ -28,9 +28,9 @@ from io import StringIO
 # ============================================================
 # CUSTOMER CONFIG — fill in to pre-load credentials
 # ============================================================
-CUSTOMER_API_KEY      = ""   # e.g. "find in Copilot → Workspace Settings → Integrations → Copilot API"
-CUSTOMER_API_PASSWORD = ""   # e.g. "find in Copilot → Workspace Settings → Integrations → Copilot API"
-CUSTOMER_NAME         = ""   # e.g. "Acme Company" — shown in the page title
+CUSTOMER_API_KEY      = ""   # e.g. "find this in Copilot Studio → Workspace Settings → Integrations → Copilot API scroll to the bottom"
+CUSTOMER_API_PASSWORD = ""   # e.g. "find this in Copilot Studio → Workspace Settings → Integrations → Copilot API scroll to the bottom"
+CUSTOMER_NAME         = ""   # e.g. "Acme Corp" — shown in the page title
 # ============================================================
 
 BASE_URL = "https://rest-api.copilot.clari.com"
@@ -423,6 +423,106 @@ def export_by_account(headers, account_name, rep_email, max_candidates, since, u
     return results
 
 
+def fetch_users(headers):
+    """Fetch all users from the workspace. Returns list of user dicts."""
+    try:
+        r = requests.get(f"{BASE_URL}/users", headers=headers, timeout=10)
+        if r.status_code == 200:
+            return r.json().get("users", [])
+    except Exception:
+        pass
+    return []
+
+
+def export_by_team(headers, manager_id, manager_name, max_calls_per_rep, since, until, page_size, log_fn):
+    """Fetch calls for all reps reporting to a given manager."""
+
+    # Step 1: Get all users and find reps under this manager
+    all_users = fetch_users(headers)
+    team_reps = [u for u in all_users if u.get("manager_id") == manager_id and u.get("role") == "REP"]
+
+    if not team_reps:
+        log_fn(f"⚠️ No reps found reporting to this manager. They may only have sub-managers.")
+        # Fallback: include anyone with this manager_id regardless of role
+        team_reps = [u for u in all_users if u.get("manager_id") == manager_id]
+
+    log_fn(f"📡 Found {len(team_reps)} reps on {manager_name}'s team:")
+    for rep in team_reps:
+        log_fn(f"   - {rep.get('name', rep.get('email', '?'))}")
+    log_fn("")
+
+    # Step 2: Pull calls for each rep and combine
+    all_results = []
+    seen_ids = set()
+
+    for rep in team_reps:
+        rep_email = rep.get("email", "")
+        rep_name  = rep.get("name", rep_email)
+        if not rep_email:
+            continue
+
+        log_fn(f"\n  Fetching calls for {rep_name}...")
+        candidate_calls = []
+        skip = 0
+
+        while len(candidate_calls) < max_calls_per_rep:
+            r = requests.get(f"{BASE_URL}/calls", headers=headers, params={
+                "filterTimeGt": since, "filterTimeLt": until,
+                "filterStatus": "POST_PROCESSING_DONE",
+                "filterUser": rep_email,
+                "sortTime": "desc",
+                "limit": page_size, "skip": skip,
+                "includePagination": "false"
+            })
+            if r.status_code != 200:
+                if r.status_code == 502:
+                    log_fn(f"    ⚠️ 502 — stopping for this rep")
+                break
+            calls = r.json().get("calls", [])
+            if not calls:
+                break
+            candidate_calls.extend(calls)
+            skip += page_size
+            time.sleep(0.2)
+
+        log_fn(f"  → {len(candidate_calls)} candidate calls for {rep_name}")
+
+        for call in candidate_calls:
+            if len(all_results) >= max_calls_per_rep * len(team_reps):
+                break
+            if call["id"] in seen_ids:
+                continue
+            seen_ids.add(call["id"])
+
+            detail = fetch_call_detail(call["id"], headers, log_fn)
+            if not detail:
+                continue
+
+            duration_sec = derive_duration(detail)
+            duration_min = round(duration_sec / 60, 1)
+
+            log_fn(f"    ✓ {call.get('title','?')[:45]} ({duration_min} min)")
+
+            all_results.append({
+                "call_id": call["id"],
+                "title": call.get("title", "Untitled"),
+                "type": call.get("type", "?"),
+                "date": call.get("time", ""),
+                "duration_min": duration_min,
+                "account": detail.get("account_name", "Unknown"),
+                "deal_name": detail.get("deal_name", ""),
+                "deal_stage": detail.get("deal_stage_live", ""),
+                "rep": rep_name,
+                "matched_topics": detail.get("topics", []),
+                "summary": detail.get("summary", {}),
+                "transcript": detail.get("transcript") or [],
+            })
+            time.sleep(0.2)
+
+    log_fn(f"\n✅ Total calls across team: {len(all_results)}")
+    return all_results
+
+
 # ============================================================
 # UI
 # ============================================================
@@ -455,7 +555,7 @@ st.subheader("2. What do you want to download?")
 
 export_type = st.radio(
     "Export type",
-    options=["Recent Calls", "Calls by Rep", "Calls by Topic", "Calls by Account"],
+    options=["Recent Calls", "Calls by Rep", "Calls by Topic", "Calls by Account", "Calls by Team"],
     horizontal=True
 )
 
@@ -556,6 +656,40 @@ elif export_type == "Calls by Account":
     output_filename = f"calls_{account_name.replace(' ', '_') if account_name else 'account'}.txt"
     header_title    = f"CALLS FOR ACCOUNT: {account_name.upper() if account_name else ''} — {date_label}"
 
+elif export_type == "Calls by Team":
+    # Fetch users live if credentials are present
+    manager_options = {}  # display name → user dict
+    if api_key and api_password:
+        try:
+            all_users = fetch_users(get_headers(api_key, api_password))
+            managers  = [u for u in all_users if u.get("role") == "MANAGER"]
+            for m in sorted(managers, key=lambda u: u.get("name", u.get("email", ""))):
+                label = m.get("name") or m.get("email", "Unknown")
+                manager_options[label] = m
+        except Exception:
+            pass
+
+    if manager_options:
+        selected_manager_name = st.selectbox(
+            "Select a manager",
+            options=list(manager_options.keys()),
+            help="Shows all managers in your Copilot workspace"
+        )
+        selected_manager = manager_options[selected_manager_name]
+        st.caption(f"📧 {selected_manager.get('email', '')}  |  ID: {selected_manager.get('id', '')[:8]}...")
+    else:
+        st.warning("Enter your API credentials above to load the manager list.")
+        selected_manager_name = None
+        selected_manager      = None
+
+    max_calls_per_rep = st.number_input(
+        "Max calls per rep",
+        min_value=10, max_value=200, value=25, step=10,
+        help="The app pulls this many calls per rep on the team, then combines them."
+    )
+    output_filename = f"calls_team_{selected_manager_name.replace(' ', '_') if selected_manager_name else 'team'}.txt"
+    header_title    = f"TEAM CALLS — {selected_manager_name or 'Team'} — {date_label}"
+
 # --- Advanced settings ---
 with st.expander("⚙️ Advanced settings (large workspaces)"):
     page_size = st.slider(
@@ -588,6 +722,10 @@ if st.button("▶️ Run Export", type="primary", use_container_width=True):
         st.error("Please enter an account name.")
         st.stop()
 
+    if export_type == "Calls by Team" and not selected_manager:
+        st.error("Please select a manager.")
+        st.stop()
+
     headers = get_headers(api_key, api_password)
 
     # Progress log
@@ -610,6 +748,8 @@ if st.button("▶️ Run Export", type="primary", use_container_width=True):
                 results = export_by_topic(headers, selected_topics, max_per_topic, since, until, page_size, log)
             elif export_type == "Calls by Account":
                 results = export_by_account(headers, account_name, rep_email_acct, max_candidates, since, until, page_size, log)
+            elif export_type == "Calls by Team":
+                results = export_by_team(headers, selected_manager["id"], selected_manager_name, max_calls_per_rep, since, until, page_size, log)
 
         if not results:
             st.warning("No calls found matching your criteria. Try expanding the date range or adjusting filters.")
